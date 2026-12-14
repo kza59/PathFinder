@@ -1,6 +1,6 @@
 import type { CallArg, CallValue, StepValues, VariableChildren } from '../src/types';
 // --- watch variable ---
-import { watchMissText, watchModel, type WatchFrame, type WatchModel } from './watchVariable';
+import { watchMissText, watchModel, type WatchFrame } from './watchVariable';
 // --- end watch variable ---
 // --- variable history ---
 import { valueHistoryModel, type LabelOf, type ValueHistoryModel } from './variableHistory';
@@ -13,6 +13,10 @@ import { cellGlyph, cellLabel, timelineModel, type TimelineCell, type TimelineMo
 import { searchByValue, type SearchModel, type ValueMatch } from './searchByValue';
 import { indexRun, type RunIndex } from './watchVariable';
 // --- end search by value ---
+// --- variable card ---
+import type { VariableSites } from '../src/types';
+import { usageModel, type UsageModel, type UsagePoint } from './variableUsage';
+// --- end variable card ---
 
 // --- variable inspector panel ---
 
@@ -54,6 +58,7 @@ export interface PaneModel {
 
 export interface PaneInput {
   label?: string;                                    // the selected node's name
+  nodeId?: string;                                   // variable card: the selected node's graph id
   value?: CallValue;                                 // arguments + locals, from the last pause
   returnValue?: string;                              // from the hot-path hook
   expanded: ReadonlySet<string>;                     // row keys the user has opened
@@ -206,10 +211,12 @@ export function paneModel(input: PaneInput): PaneModel {
 export interface VariablePaneDeps {
   /** Ask the extension for a page of children; the answer arrives as a variableChildren message. */
   requestChildren(ref: number): void;
-  // --- watch variable ---
-  /** The names this path offers, so the input's suggestion list can be refreshed. */
-  watchNamesChanged?(names: string[]): void;
-  // --- end watch variable ---
+  // --- variable card ---
+  /** Ask the extension where `name` is defined and modified; the answer arrives through setSites. */
+  requestSites?(nodeId: string, name: string): void;
+  /** Open the editor at a line the card lists. */
+  openSite?(nodeId: string, file: string, line: number): void;
+  // --- end variable card ---
   // --- variable history ---
   /** A timeline entry was clicked: select that recorded step across the whole UI. */
   historyStepPicked?(index: number): void;
@@ -224,6 +231,8 @@ export class VariablePane {
   /** Runs longer than this are searched without a cached index; see `cachedIndex`. */
   public static readonly MAX_INDEXED_STEPS = 1500;
   // --- end search by value ---
+  /** variable card: modification lines listed before "+N more". */
+  public static readonly MAX_CARD_SITES = 8;
   private readonly expanded = new Set<string>();
   private input: PaneInput = { expanded: this.expanded, children: new Map() };
   // --- watch variable ---
@@ -261,22 +270,92 @@ export class VariablePane {
    */
   private cachedIndex?: { steps: readonly HistoryStep[]; index: RunIndex };
   // --- end search by value ---
+  // --- variable card ---
+  /** The variable that was right-clicked, in the function it belongs to. */
+  private card?: { nodeId: string; name: string };
+  /** Static lookups by `nodeId\0name`; absent while one is in flight. */
+  private readonly sites = new Map<string, VariableSites>();
+  private cachedUsage?: { steps: readonly HistoryStep[]; key: string; model: UsageModel };
+  /** Set by openCard so the render that follows moves the keyboard into the card. */
+  private focusCard = false;
+  /** The value-history section follows its own name, opened from the card. */
+  private historyName = '';
+  // --- end variable card ---
 
+  /**
+   * `tools`, when given, receives the timeline and the value-search results instead of `host`: the
+   * caller keeps it inside a collapsed "More tools" disclosure, beside the search input it owns.
+   */
   constructor(
     private readonly host: HTMLElement,
     private readonly title: HTMLElement,
     private readonly deps: VariablePaneDeps,
+    private readonly tools?: HTMLElement,
   ) {}
 
   /** Everything except the expansion state, which the pane owns itself. */
   public update(input: Omit<PaneInput, 'expanded'>): void {
-    const sameNode = input.label === this.input.label;
+    const sameNode = input.label === this.input.label && input.nodeId === this.input.nodeId;
     this.input = { ...input, expanded: this.expanded };
     if (!sameNode) {
       this.expanded.clear(); // a different function: start collapsed
+      this.card = undefined; // variable card: it described the other function's variable
     }
     this.render();
   }
+
+  // --- variable card ---
+  /** Opens the card for one of the selected function's variables and asks where it is written. */
+  public openCard(name: string): void {
+    const nodeId = this.input.nodeId;
+    if (nodeId === undefined) {
+      return;
+    }
+    this.card = { nodeId, name };
+    this.focusCard = true;
+    // Asked again on every open, even with an answer cached: the file may have been edited since.
+    this.deps.requestSites?.(nodeId, name);
+    this.render();
+  }
+
+  public closeCard(): void {
+    this.card = undefined;
+    this.render();
+  }
+
+  public get cardName(): string | undefined {
+    return this.card?.name;
+  }
+
+  /** The extension's answer to requestSites. Kept even when the card has moved on, as a cache. */
+  public setSites(sites: VariableSites): void {
+    this.sites.set(`${sites.nodeId}\0${sites.name}`, sites);
+    if (this.card && this.card.nodeId === sites.nodeId && this.card.name === sites.name) {
+      this.render();
+    }
+  }
+
+  /** Shows (or, with '', hides) the value-history section for a name. */
+  public showHistory(name: string): void {
+    this.historyName = name;
+    this.render();
+  }
+
+  public get historyShown(): string {
+    return this.historyName;
+  }
+
+  private usageModelCached(nodeId: string, name: string): UsageModel {
+    const key = `${nodeId}\0${name}`;
+    const cached = this.cachedUsage;
+    if (cached && cached.steps === this.historySteps && cached.key === key) {
+      return cached.model;
+    }
+    const model = usageModel(nodeId, name, this.historySteps);
+    this.cachedUsage = { steps: this.historySteps, key, model };
+    return model;
+  }
+  // --- end variable card ---
 
   // --- watch variable ---
   /**
@@ -289,6 +368,20 @@ export class VariablePane {
   public setWatch(name: string, frames: readonly WatchFrame[]): void {
     this.watchName = name;
     this.watchFrames = [...frames];
+    this.render();
+  }
+
+  /** The path moved: new frames for whatever name is watched (the card sets the name). */
+  public setWatchFrames(frames: readonly WatchFrame[]): void {
+    this.watchFrames = [...frames];
+    if (this.watchName.trim()) {
+      this.render(); // nothing watched: the frames are only kept for when something is
+    }
+  }
+
+  /** Watches (or, with '', stops watching) a name along the highlighted path. */
+  public watch(name: string): void {
+    this.watchName = name;
     this.render();
   }
 
@@ -322,17 +415,17 @@ export class VariablePane {
   /** The history model for the current name and run, computed once per (steps, name). */
   private historyModelCached(): ValueHistoryModel {
     const cached = this.cachedHistory;
-    if (cached && cached.steps === this.historySteps && cached.name === this.watchName) {
+    if (cached && cached.steps === this.historySteps && cached.name === this.historyName) {
       return cached.model;
     }
-    const model = valueHistoryModel(this.watchName, this.historySteps, this.deps.labelOf);
-    this.cachedHistory = { steps: this.historySteps, name: this.watchName, model };
+    const model = valueHistoryModel(this.historyName, this.historySteps, this.deps.labelOf);
+    this.cachedHistory = { steps: this.historySteps, name: this.historyName, model };
     return model;
   }
 
   /** The timeline model for the current run, computed once per (steps, pinned name). */
   private timelineModelCached(): TimelineModel {
-    const pinned = this.watchName.trim();
+    const pinned = (this.card?.name ?? this.historyName).trim(); // the variable being looked at
     const cached = this.cachedTimeline;
     if (cached && cached.steps === this.historySteps && cached.pinned === pinned) {
       return cached.model;
@@ -400,6 +493,10 @@ export class VariablePane {
     // The selected function's own variables come first: a long watch or history must never push
     // the arguments and locals out of view.
     this.renderInspector(model, doc);
+    // --- variable card ---
+    // Right under the variables it describes, above anything it opened.
+    this.renderCard(doc);
+    // --- end variable card ---
     // --- watch variable ---
     // Drawn whatever the inspector shows: the watch follows the path, so it has something to say
     // even when no function is selected and the inspector only has a message.
@@ -412,13 +509,18 @@ export class VariablePane {
     // --- variable timeline ---
     // Always present once a run is recorded, but collapsed, so the multi-variable grid costs no
     // vertical space in a pane that already stacks four sections.
-    this.renderTimeline(doc);
-    // --- end variable timeline ---
+    // The rarely-needed tools draw into the caller's "More tools" disclosure when there is one.
+    const tools = this.tools ?? this.host;
+    if (this.tools) {
+      this.tools.replaceChildren();
+    }
     // --- search by value ---
     // Only when something is being searched for: a search is an active act, so it needs no
     // disclosure to click open, and it costs nothing when the box is empty.
-    this.renderSearch(doc);
+    this.renderSearch(doc, tools);
     // --- end search by value ---
+    this.renderTimeline(doc, tools);
+    // --- end variable timeline ---
   }
 
   /** The arguments, locals and return value of the selected function, or its one-line message. */
@@ -459,21 +561,21 @@ export class VariablePane {
 
   // --- watch variable ---
   /** The watch section: one row per node of the path, or a single message. */
-  private renderWatch(doc: Document): WatchModel {
-    const model = watchModel(this.watchName, this.watchFrames);
-    this.deps.watchNamesChanged?.(model.names);
+  private renderWatch(doc: Document): void {
     if (!this.watchName.trim()) {
-      return model; // nothing watched: the pane looks exactly as it did before this feature
+      return; // nothing watched: no section, and no walk of the path either
     }
+    const model = watchModel(this.watchName, this.watchFrames);
     const block = this.host.appendChild(doc.createElement('section'));
     block.className = 'pane-section watch-section';
     const heading = block.appendChild(doc.createElement('h3'));
     heading.textContent = `Watch: ${model.name}`;
+    this.closeButton(heading, `Stop watching ${model.name}`, () => this.watch(''), doc);
     if (model.message) {
       const note = block.appendChild(doc.createElement('p'));
       note.className = 'pane-note';
       note.textContent = model.message;
-      return model;
+      return;
     }
     if (model.note) {
       const note = block.appendChild(doc.createElement('p'));
@@ -503,26 +605,26 @@ export class VariablePane {
         origin.textContent = row.origin;
       }
     });
-    return model;
   }
   // --- end watch variable ---
 
   // --- variable history ---
   /** The value-history section: one row per recorded change, gaps marked, each row clickable. */
-  private renderValueHistory(doc: Document): ValueHistoryModel {
-    const model = this.historyModelCached(); // variable timeline: shared memoization
-    if (!this.watchName.trim()) {
-      return model; // nothing watched: the pane looks exactly as it did before this feature
+  private renderValueHistory(doc: Document): void {
+    if (!this.historyName.trim()) {
+      return; // not opened from the card: no section, and no walk of the run
     }
+    const model = this.historyModelCached(); // variable timeline: shared memoization
     const block = this.host.appendChild(doc.createElement('section'));
     block.className = 'pane-section vhistory-section';
     const heading = block.appendChild(doc.createElement('h3'));
     heading.textContent = `History: ${model.name}`;
+    this.closeButton(heading, `Hide the history of ${model.name}`, () => this.showHistory(''), doc);
     const note = block.appendChild(doc.createElement('p'));
     note.className = 'pane-note';
     note.textContent = model.message ?? model.note ?? '';
     if (model.message) {
-      return model;
+      return;
     }
 
     for (const row of model.rows) {
@@ -545,7 +647,6 @@ export class VariablePane {
       trailing.className = 'pane-note';
       trailing.textContent = `+${model.more} more changes not shown`;
     }
-    return model;
   }
 
   /** One timeline entry. A button, because clicking it moves the whole UI to that step. */
@@ -577,9 +678,9 @@ export class VariablePane {
 
   // --- variable timeline ---
   /** The multi-variable grid, inside a details/summary so it opens only when wanted. */
-  private renderTimeline(doc: Document): TimelineModel {
+  private renderTimeline(doc: Document, parent: HTMLElement): TimelineModel {
     const model = this.timelineModelCached();
-    const block = this.host.appendChild(doc.createElement('details'));
+    const block = parent.appendChild(doc.createElement('details'));
     block.className = 'pane-section vtimeline-section';
     if (this.timelineOpen) {
       block.setAttribute('open', 'open');
@@ -655,12 +756,12 @@ export class VariablePane {
 
   // --- search by value ---
   /** Where a value was held: one row per collapsed (node, variable, value) run. */
-  private renderSearch(doc: Document): SearchModel {
+  private renderSearch(doc: Document, parent: HTMLElement): void {
     if (!this.searchQuery.trim()) {
-      return this.searchModelCached(); // nothing searched: no section at all
+      return; // nothing searched: no section, and no search either
     }
     const model = this.searchModelCached();
-    const block = this.host.appendChild(doc.createElement('section'));
+    const block = parent.appendChild(doc.createElement('section'));
     block.className = 'pane-section vsearch-section';
     const heading = block.appendChild(doc.createElement('h3'));
     heading.textContent = `Value: ${model.query}`;
@@ -669,7 +770,7 @@ export class VariablePane {
     note.className = 'pane-note';
     note.textContent = model.message ?? model.note ?? '';
     if (model.message || !model.rows.length) {
-      return model;
+      return;
     }
 
     for (const row of model.rows) {
@@ -680,7 +781,6 @@ export class VariablePane {
       trailing.className = 'pane-note';
       trailing.textContent = `+${model.more} more matches not shown`;
     }
-    return model;
   }
 
   /** One match. A button, because clicking it moves the whole UI to that step. */
@@ -723,6 +823,22 @@ export class VariablePane {
     element.className = row.note ? 'pane-row pane-row-note' : 'pane-row';
     element.style.paddingLeft = `${row.depth * 14}px`;
     element.dataset.key = row.key;
+    // --- variable card ---
+    // A top-level argument or local can be right-clicked (or, focused, opened with the context-menu
+    // key / Shift+F10, which raise the same event) for where it is defined, modified and used.
+    if (row.depth === 0 && !row.note && /^(args|locals)\//.test(row.key) && this.input.nodeId !== undefined) {
+      element.className += ' pane-row-inspectable';
+      if (this.card?.name === row.name) {
+        element.className += ' pane-row-carded';
+      }
+      element.setAttribute('tabindex', '0');
+      element.title = `Right-click ${row.name}: where it is defined, modified and used`;
+      element.addEventListener('contextmenu', event => {
+        event.preventDefault(); // replaces the webview's own copy/paste menu on these rows only
+        this.openCard(row.name);
+      });
+    }
+    // --- end variable card ---
 
     if (row.ref !== undefined) {
       const toggle = element.appendChild(doc.createElement('button'));
@@ -753,6 +869,161 @@ export class VariablePane {
     }
     return element;
   }
+
+  // --- variable card ---
+  /** A small × at the end of a section heading. */
+  private closeButton(heading: HTMLElement, label: string, onClose: () => void, doc: Document): void {
+    const button = heading.appendChild(doc.createElement('button'));
+    button.type = 'button';
+    button.className = 'pane-close';
+    button.textContent = '×';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.addEventListener('click', onClose);
+  }
+
+  /**
+   * The right-clicked variable: where it is defined and modified (static, from the source), then
+   * when it was first and last used (dynamic, from the recorded run), then the two deeper views.
+   */
+  private renderCard(doc: Document): void {
+    const card = this.card;
+    if (!card || card.nodeId !== this.input.nodeId) {
+      return;
+    }
+    const block = this.host.appendChild(doc.createElement('section'));
+    block.className = 'pane-section vcard-section';
+    block.setAttribute('tabindex', '-1');
+    block.setAttribute('aria-label', `${card.name}: where it is defined, modified and used`);
+    block.addEventListener('keydown', event => {
+      if ((event as KeyboardEvent).key === 'Escape') {
+        this.closeCard();
+      }
+    });
+    const heading = block.appendChild(doc.createElement('h3'));
+    heading.textContent = card.name;
+    this.closeButton(heading, `Close ${card.name}`, () => this.closeCard(), doc);
+
+    this.renderSites(block, card, doc);
+    this.renderUsage(block, card, doc);
+
+    const actions = block.appendChild(doc.createElement('div'));
+    actions.className = 'vcard-actions';
+    const toggle = (text: string, on: boolean, flip: () => void) => {
+      const button = actions.appendChild(doc.createElement('button'));
+      button.type = 'button';
+      button.className = 'vcard-action';
+      button.textContent = text;
+      button.setAttribute('aria-pressed', String(on));
+      button.addEventListener('click', flip);
+    };
+    const watching = this.watchName === card.name;
+    toggle('Watch along path', watching, () => this.watch(watching ? '' : card.name));
+    const showing = this.historyName === card.name;
+    toggle('Value history', showing, () => this.showHistory(showing ? '' : card.name));
+
+    if (this.focusCard) {
+      this.focusCard = false;
+      block.focus();
+      (block as Partial<HTMLElement>).scrollIntoView?.({ block: 'nearest' });
+    }
+  }
+
+  /** "Defined" and "Modified": what the source says, before anything has run. */
+  private renderSites(block: HTMLElement, card: { nodeId: string; name: string }, doc: Document): void {
+    const sub = block.appendChild(doc.createElement('h4'));
+    sub.textContent = 'In the source';
+    const sites = this.sites.get(`${card.nodeId}\0${card.name}`);
+    if (!sites) {
+      this.cardNote(block, 'Looking it up…', doc);
+      return;
+    }
+    if (sites.error) {
+      this.cardNote(block, sites.error, doc);
+      return;
+    }
+    const open = (file: string, line: number) => this.deps.openSite?.(card.nodeId, file, line);
+    const fileName = (file: string) => file.split(/[\\/]/).pop() ?? file;
+    const defined = sites.defined;
+    this.cardRow(block, 'Defined', defined
+      ? { button: `${fileName(defined.file)}:${defined.line}`, text: defined.text, go: () => open(defined.file, defined.line),
+        label: `Open ${fileName(defined.file)} at line ${defined.line}` }
+      : { text: 'not found in this function' }, doc);
+    const shown = sites.modified.slice(0, VariablePane.MAX_CARD_SITES);
+    if (!shown.length) {
+      this.cardRow(block, 'Modified', { text: 'never, after its definition' }, doc);
+    }
+    shown.forEach((site, index) => {
+      this.cardRow(block, index ? '' : 'Modified', {
+        button: `line ${site.line}`, text: site.text, go: () => open(site.file, site.line),
+        label: `Open ${fileName(site.file)} at line ${site.line}`,
+      }, doc);
+    });
+    const more = sites.modified.length - shown.length;
+    if (more > 0) {
+      this.cardNote(block, `+${more} more`, doc);
+    }
+    if (sites.via === 'text search') {
+      this.cardNote(block, 'From a text search (no language server answer): may miss or misread some lines.', doc);
+    }
+  }
+
+  /** "First used", "Last changed", "Last used": what the recorded run says. */
+  private renderUsage(block: HTMLElement, card: { nodeId: string; name: string }, doc: Document): void {
+    const sub = block.appendChild(doc.createElement('h4'));
+    sub.textContent = 'In the recorded run';
+    const model = this.usageModelCached(card.nodeId, card.name);
+    if (model.message) {
+      this.cardNote(block, model.message, doc);
+      return;
+    }
+    const step = (point: UsagePoint) => ({
+      button: `step ${point.index + 1}`, text: point.value,
+      go: () => this.deps.historyStepPicked?.(point.index), label: `Go to step ${point.index + 1}`,
+    });
+    this.cardRow(block, 'First used', step(model.first!), doc);
+    this.cardRow(block, 'Last changed', model.lastChange ? step(model.lastChange) : { text: 'never changed' }, doc);
+    // Only when it says something new: a variable last seen at its last change has one answer.
+    if (model.last && model.last.index !== model.lastChange?.index && model.last.index !== model.first?.index) {
+      this.cardRow(block, 'Last used', step(model.last), doc);
+    }
+    this.cardNote(block, `Held a value at ${model.seen} of ${model.total} steps · ${model.changes} ${model.changes === 1 ? 'change' : 'changes'}.`, doc);
+  }
+
+  /** One key / location / text line of the card. The location is a button when it can be visited. */
+  private cardRow(
+    block: HTMLElement, key: string,
+    entry: { button?: string; text: string; go?: () => void; label?: string },
+    doc: Document,
+  ): void {
+    const row = block.appendChild(doc.createElement('div'));
+    row.className = 'pane-row vcard-row';
+    const name = row.appendChild(doc.createElement('span'));
+    name.className = 'vcard-key';
+    name.textContent = key;
+    if (entry.button && entry.go) {
+      const button = row.appendChild(doc.createElement('button'));
+      button.type = 'button';
+      button.className = 'vcard-go';
+      button.textContent = entry.button;
+      if (entry.label) {
+        button.title = entry.label;
+        button.setAttribute('aria-label', `${entry.label}: ${entry.text}`);
+      }
+      button.addEventListener('click', entry.go);
+    }
+    const value = row.appendChild(doc.createElement('span'));
+    value.className = 'pane-value';
+    value.textContent = entry.text;
+    value.title = entry.text;
+  }
+
+  private cardNote(block: HTMLElement, text: string, doc: Document): void {
+    const note = block.appendChild(doc.createElement('p'));
+    note.className = 'pane-note';
+    note.textContent = text;
+  }
+  // --- end variable card ---
 
   private toggle(row: PaneRow): void {
     if (row.ref === undefined) {

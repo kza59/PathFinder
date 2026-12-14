@@ -60,6 +60,7 @@ function fixture() {
   const modules: Record<string, unknown> = {
     crypto,
     './callerPreview': { callerExpansionPreview },
+    '../variableSitesProvider': { findVariableSites: () => Promise.reject(new Error('not used here')) }, // variable card
     vscode: {
       EventEmitter: Emitter, ViewColumn: { Beside: 2 },
       Uri: { joinPath: (_uri: unknown, ...parts: string[]) => parts.join('/') },

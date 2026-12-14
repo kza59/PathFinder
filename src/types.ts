@@ -75,6 +75,28 @@ export type CallerExpansionPreview =
 export type BreakpointCounts = Record<string, number>;
 // --- end breakpoint markers ---
 
+// --- variable card ---
+/** One line of source that mentions a variable: where it is defined, or where it is written. */
+export interface VariableSite {
+  file: string;  // absolute path
+  line: number;  // 1-based
+  text: string;  // that line, trimmed, for the card
+}
+/**
+ * Where a variable of one graph node is defined and written, read from the source without running it.
+ * `via` says how: the language server's definition + write highlights, or a plain text search when
+ * the server gave nothing (not installed, still indexing, or no write kinds for this language).
+ */
+export interface VariableSites {
+  nodeId: string;
+  name: string;
+  defined?: VariableSite;
+  modified: VariableSite[]; // writes inside the function, excluding the definition itself, in line order
+  via: 'language server' | 'text search';
+  error?: string;           // the lookup itself failed (file unreadable, node gone)
+}
+// --- end variable card ---
+
 // --- session history ---
 // --- per-step variable capture ---
 /**
@@ -124,7 +146,8 @@ export type GraphMessage =
   | { type: 'callValues'; values: CallValues } // call values feature
   | { type: 'breakpoints'; counts: BreakpointCounts } // breakpoint markers
   | { type: 'variableChildren'; result: VariableChildren } // expand complex variables feature
-  | SessionHistoryMessage; // session history
+  | SessionHistoryMessage // session history
+  | { type: 'variableSites'; sites: VariableSites }; // variable card
 
 export interface NodeClickedMessage {
   type: 'nodeClicked';
@@ -161,5 +184,15 @@ export interface ExpandVariableMessage {
 }
 // --- end expand complex variables feature ---
 
+// --- variable card ---
+/** Webview -> extension: where is `name` defined and written inside graph node `nodeId`? */
+export interface VariableSitesMessage {
+  type: 'variableSites';
+  nodeId: string;
+  name: string;
+}
+// --- end variable card ---
+
 export type WebviewMessage = { type: 'ready' } | NodeClickedMessage | CopyPathMessage | ExpandCallersMessage
-  | PreviewCallersMessage | ExpandVariableMessage; // expand complex variables feature
+  | PreviewCallersMessage | ExpandVariableMessage // expand complex variables feature
+  | VariableSitesMessage; // variable card

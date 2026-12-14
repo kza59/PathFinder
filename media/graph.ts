@@ -749,7 +749,6 @@ export function initializeGraphWebview(): void {
 
   // --- variable inspector panel ---
   const paneHost = document.getElementById('variable-pane') as HTMLElement;
-  const paneBody = document.getElementById('variable-pane-body') as HTMLElement;
   const paneTitle = document.getElementById('variable-pane-title') as HTMLElement;
   const paneResizer = document.getElementById('variable-resizer') as HTMLElement;
   const paneToggle = document.getElementById('toggle-variables') as HTMLButtonElement;
@@ -761,29 +760,19 @@ export function initializeGraphWebview(): void {
   /** Set once the navigation exists, so a timeline click can move the whole UI to that step. */
   let goToStep: (index: number) => void = () => {};
   // --- end variable history ---
-  // --- watch variable ---
-  const watchInput = document.getElementById('watch-input') as HTMLInputElement;
-  const watchList = document.getElementById('watch-names') as HTMLDataListElement;
-  const watchClear = document.getElementById('watch-clear') as HTMLButtonElement;
-  const watchStatus = document.getElementById('watch-status')!;
-  // --- end watch variable ---
-  const variablePane = new VariablePane(paneBody, paneTitle, {
+  // --- variable card ---
+  // The pane re-renders its content element; the "More tools" disclosure beside it is static, so
+  // the value-search input inside it keeps focus and caret across re-renders.
+  const paneContent = document.getElementById('variable-pane-content') as HTMLElement;
+  const paneTools = document.getElementById('variable-tools') as HTMLElement;
+  const paneToolsBody = document.getElementById('variable-tools-body') as HTMLElement;
+  // --- end variable card ---
+  const variablePane = new VariablePane(paneContent, paneTitle, {
     requestChildren: ref => requestChildren(ref, MAX_CHILDREN),
-    // --- watch variable ---
-    // Rewritten only when the set actually changes: the watch re-renders on every path change, and
-    // replacing the options under an open dropdown would close it mid-pick.
-    watchNamesChanged: names => {
-      const current = Array.from(watchList.options, option => option.value);
-      if (current.length === names.length && current.every((name, index) => name === names[index])) {
-        return;
-      }
-      watchList.replaceChildren(...names.map(name => {
-        const option = document.createElement('option');
-        option.value = name;
-        return option;
-      }));
-    },
-    // --- end watch variable ---
+    // --- variable card ---
+    requestSites: (nodeId, name) => vscode.postMessage({ type: 'variableSites', nodeId, name }),
+    openSite: (nodeId, file, line) => vscode.postMessage({ type: 'nodeClicked', id: nodeId, file, line }),
+    // --- end variable card ---
     // --- variable history ---
     historyStepPicked: index => goToStep(index),
     labelOf: nodeId => {
@@ -791,7 +780,7 @@ export function initializeGraphWebview(): void {
       return element.length && element.isNode() ? element.data('label') as string : undefined;
     },
     // --- end variable history ---
-  });
+  }, paneToolsBody); // variable card: the timeline and search results live under "More tools"
 
   /** Which node the pane describes, and whether a recorded step is being scrubbed. */
   let paneSelection: string | undefined;
@@ -805,6 +794,7 @@ export function initializeGraphWebview(): void {
     const node = paneSelection === undefined ? undefined : cy.getElementById(paneSelection);
     variablePane.update({
       label: node?.isNode() ? (node.data('label') as string) : undefined,
+      nodeId: node?.isNode() ? paneSelection : undefined, // variable card
       value: paneSelection === undefined ? undefined : renderer.callValue(paneSelection),
       returnValue: paneSelection === undefined ? undefined : renderer.returnValue(paneSelection),
       children: childrenByRef,
@@ -887,7 +877,7 @@ export function initializeGraphWebview(): void {
   valueStatus.setAttribute('role', 'status');
   valueStatus.setAttribute('aria-live', 'polite');
   valueStatus.textContent = 'No value searched';
-  paneHost.insertBefore(searchBar, paneBody);
+  paneTools.insertBefore(searchBar, paneToolsBody); // variable card: under "More tools", not the header
   document.querySelector('.sr-only')?.appendChild(valueStatus);
 
   const refreshSearch = () => {
@@ -917,24 +907,14 @@ export function initializeGraphWebview(): void {
   });
   // --- end search by value ---
 
+  // The watched name is set from the variable card; here only the path it resolves against moves.
   const refreshWatch = () => {
     if (paneHost.hidden) {
       return;
     }
-    variablePane.setWatch(watchInput.value, watchFrames());
-    // variable history: the same name drives the time axis, so it re-renders with the space axis.
-    variablePane.setHistory(historySteps);
-    const watching = watchInput.value.trim();
-    watchClear.hidden = !watching;
-    watchStatus.textContent = watching ? `Watching ${watching}` : 'No variable watched';
+    variablePane.setWatchFrames(watchFrames());
+    variablePane.setHistory(historySteps); // variable history
   };
-
-  watchInput.addEventListener('input', refreshWatch);
-  watchClear.addEventListener('click', () => {
-    watchInput.value = '';
-    refreshWatch();
-    watchInput.focus();
-  });
   // --- end watch variable ---
 
   const PANE_MIN = 220;
@@ -1468,6 +1448,11 @@ export function initializeGraphWebview(): void {
         refreshPane(); // variable inspector panel
         break;
       // --- end expand complex variables feature ---
+      // --- variable card ---
+      case 'variableSites':
+        variablePane.setSites(message.sites);
+        break;
+      // --- end variable card ---
       // --- end call values feature ---
       // --- breakpoint markers ---
       case 'breakpoints':

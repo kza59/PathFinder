@@ -12,6 +12,7 @@ import { asNumber, matchTier, MAX_RESULTS, searchByValue, unquote } from './sear
 // --- end search by value ---
 import { MAX_HISTORY_ROWS, valueHistoryModel } from './variableHistory'; // variable history
 // --- variable timeline ---
+import { usageModel } from './variableUsage'; // variable card
 import { cellGlyph, cellLabel, MAX_COLUMNS, MAX_LANES, timelineModel, type CellState } from './variableTimeline';
 // --- end variable timeline ---
 import { largeSearchGraph } from '../src/test/mockdata';
@@ -74,6 +75,7 @@ class PaneEl {
   public style: Record<string, string> = {};
   public attributes: Record<string, string> = {};
   public clicks: (() => void)[] = [];
+  public readonly listeners: Record<string, ((event: Event) => void)[]> = {};
   public readonly classes = new Set<string>();
   public readonly classList = {
     toggle: (name: string, on: boolean) => { if (on) this.classes.add(name); else this.classes.delete(name); },
@@ -83,8 +85,19 @@ class PaneEl {
   public appendChild(child: PaneEl): PaneEl { this.children.push(child); return child; }
   public replaceChildren(...next: PaneEl[]): void { this.children = next; }
   public setAttribute(name: string, value: string): void { this.attributes[name] = value; }
-  public addEventListener(_name: string, handler: (event: Event) => void): void {
-    this.clicks.push(() => handler({ preventDefault() {} } as Event));
+  public addEventListener(name: string, handler: (event: Event) => void): void {
+    (this.listeners[name] ??= []).push(handler);
+    if (name === 'click') {
+      this.clicks.push(() => handler({ preventDefault() {} } as Event));
+    }
+  }
+  /** Raises an event on this element; returns whether a handler called preventDefault. */
+  public fire(name: string, extra: Record<string, unknown> = {}): boolean {
+    let prevented = false;
+    for (const handler of this.listeners[name] ?? []) {
+      handler({ preventDefault() { prevented = true; }, ...extra } as unknown as Event);
+    }
+    return prevented;
   }
   public focus(): void {}
   /** Section headings, in render order. */
@@ -1512,10 +1525,8 @@ const cases: [string, (cy: Core, renderer: GraphRenderer) => void | Promise<void
     const host = new PaneEl();
     const title = new PaneEl();
     const requested: number[] = [];
-    const suggested: string[][] = [];
     const pane = new VariablePane(host as unknown as HTMLElement, title as unknown as HTMLElement, {
       requestChildren: ref => requested.push(ref),
-      watchNamesChanged: names => suggested.push(names),
     });
     const frames = [
       { id: 'main', label: 'main', values: { args: [], locals: [{ name: 'total', value: '0' }] } },
@@ -1525,9 +1536,8 @@ const cases: [string, (cy: Core, renderer: GraphRenderer) => void | Promise<void
     // Nothing selected: the inspector has only a message, but the watch still has something to say.
     pane.setWatch('total', frames);
     assert.equal(pane.watched, 'total');
-    assert.deepEqual(host.headings(), ['Watch: total', 'History: total']); // variable history: siblings
+    assert.deepEqual(host.headings(), ['Watch: total']); // the history is opened separately now
     assert.deepEqual(paneRows(host.section('Watch')), [['main', '0', 'local'], ['add', '3', 'arg']]);
-    assert.deepEqual(suggested.at(-1), ['total']); // the input's suggestion list follows the path
 
     // With a selection, the inspector's own sections come FIRST, so a long watch can't bury them.
     pane.update({
@@ -1536,7 +1546,7 @@ const cases: [string, (cy: Core, renderer: GraphRenderer) => void | Promise<void
       children: new Map(),
     });
     assert.deepEqual(host.headings(),
-      ['Arguments', 'Local variables', 'Return value', 'Watch: total', 'History: total']);
+      ['Arguments', 'Local variables', 'Return value', 'Watch: total']);
 
     // Open the argument's twisty, then re-render the watch: the disclosure must stay open.
     const twisty = host.section('Arguments')!.children.find(child => child.className === 'pane-row')!
@@ -1552,6 +1562,13 @@ const cases: [string, (cy: Core, renderer: GraphRenderer) => void | Promise<void
 
     // An empty name takes the section away entirely: the pane is exactly what it was before.
     pane.setWatch('', frames);
+    assert.deepEqual(host.headings(), ['Arguments', 'Local variables', 'Return value']);
+
+    // The heading's × stops watching, and new frames alone never bring the section back.
+    pane.setWatch('total', frames);
+    host.section('Watch')!.children[0].children.find(child => child.className === 'pane-close')!.clicks[0]();
+    assert.equal(pane.watched, '');
+    pane.setWatchFrames(frames);
     assert.deepEqual(host.headings(), ['Arguments', 'Local variables', 'Return value']);
   }],
   // --- end watch variable ---
@@ -1676,9 +1693,9 @@ const cases: [string, (cy: Core, renderer: GraphRenderer) => void | Promise<void
     const blank: HistoryStep = { path: ['f'], reason: 'step', time: 0, session: 'Run' };
 
     // Nothing recorded yet: the section still appears, with the scrubber's kind of message.
-    pane.setWatch('n', []);
+    pane.showHistory('n');
     pane.setHistory([]);
-    assert.deepEqual(host.headings(), ['Watch: n', 'History: n']);
+    assert.deepEqual(host.headings(), ['History: n']);
     assert.match(host.section('History')!.children[1].textContent, /No recorded session yet/);
 
     pane.setHistory([hit('1'), hit('1'), blank, hit('2')]);
@@ -1697,8 +1714,8 @@ const cases: [string, (cy: Core, renderer: GraphRenderer) => void | Promise<void
     rows[1].clicks[0]();
     assert.deepEqual(picked, [0, 3]);
 
-    // Clearing the name takes both sections away together.
-    pane.setWatch('', []);
+    // Clearing the name takes the section away.
+    pane.showHistory('');
     assert.deepEqual(host.headings(), []);
   }],
   // --- end variable history ---
@@ -1910,7 +1927,7 @@ const cases: [string, (cy: Core, renderer: GraphRenderer) => void | Promise<void
     assert.equal(cells[2].clicks.length, 0);
 
     // Opening is remembered across re-renders (in memory, by design).
-    pane.setWatch('n', []);
+    pane.showHistory('n');
     assert.equal(host.children.find(child => child.tag === 'details')!.attributes.open, 'open');
   }],
   ['pane: the same run keeps its caches, and a new graph refreshes the node names', () => {
@@ -1923,16 +1940,17 @@ const cases: [string, (cy: Core, renderer: GraphRenderer) => void | Promise<void
       path: ['f'], reason: 'step', time: 0, session: 'Run',
       values: { f: { args: [{ name: 'n', value: '1' }], locals: [] } },
     }];
-    pane.setWatch('n', []);
+    pane.showHistory('n');
     pane.setHistory(steps);
     const built = labelCalls;
     assert.ok(built > 0);
     // What every path change does: same array again, so nothing is recomputed.
     pane.setHistory(steps);
-    pane.setWatch('n', []);
+    pane.setWatchFrames([]);
+    pane.showHistory('n');
     assert.equal(labelCalls, built);
     pane.labelsChanged();
-    pane.setWatch('n', []);
+    pane.showHistory('n');
     assert.ok(labelCalls > built);
   }],
   ['search: no hits says when a capped value could have hidden one', () => {
@@ -1955,15 +1973,15 @@ const cases: [string, (cy: Core, renderer: GraphRenderer) => void | Promise<void
       values: { f: { args: [{ name: 'n', value: String(i) }], locals: [] } },
     }));
     pane.setHistory(steps);
-    pane.setWatch('n', []);
+    pane.showHistory('n');
     const after = labelCalls;
     assert.ok(after > 0, 'the history model was built at least once');
     // render() runs on every path change; the whole-run scan must not run again with it.
-    pane.setWatch('n', []);
+    pane.showHistory('n');
     pane.setWatch('n', []);
     assert.equal(labelCalls, after, 'the cached model was rebuilt on an unchanged run and name');
     // A new name invalidates it.
-    pane.setWatch('other', []);
+    pane.showHistory('other');
     assert.ok(labelCalls >= after, 'a name change rebuilds the history model');
   }],
   // --- end variable timeline ---
@@ -2167,10 +2185,153 @@ const cases: [string, (cy: Core, renderer: GraphRenderer) => void | Promise<void
     assert.match(host.section('Value')!.children[1].textContent, /No recorded session yet/);
   }],
   // --- end search by value ---
+  // --- variable card ---
+  ['card usage: first use, last change and last use, scoped to one function', () => {
+    const at = (node: string, value?: string): HistoryStep => ({
+      path: [node], reason: 'step', time: 0, session: 'Run',
+      values: { [node]: { args: [], locals: value === undefined ? [] : [{ name: 'total', value }] } },
+    });
+    const blank: HistoryStep = { path: ['f'], reason: 'step', time: 0, session: 'Run' };
+    const model = usageModel('f', 'total', [
+      at('f'),            // captured, not bound yet
+      at('f', '0'),       // first use
+      at('g', '99'),      // a different function's total: not this variable
+      blank,
+      at('f', '0'),       // held across an unrecorded gap: not a change
+      at('f', '5'),       // the last change
+      at('f', '5'),       // the last use
+    ]);
+    assert.deepEqual(model.first, { index: 1, value: '0' });
+    assert.deepEqual(model.lastChange, { index: 5, value: '5' });
+    assert.deepEqual(model.last, { index: 6, value: '5' });
+    assert.equal(model.seen, 4);
+    assert.equal(model.changes, 1);
+    assert.equal(model.message, undefined);
+    // Starred parameters match bare, as in the watch.
+    const starred: HistoryStep = { path: ['f'], reason: 'step', time: 0, session: 'Run',
+      values: { f: { args: [{ name: '*args', value: '(1,)' }], locals: [] } } };
+    assert.equal(usageModel('f', 'args', [starred]).first?.value, '(1,)');
+    // A constant has no last change.
+    assert.equal(usageModel('f', 'total', [at('f', '1'), at('f', '1')]).lastChange, undefined);
+  }],
+  ['card usage: says why when there is nothing to show', () => {
+    assert.match(usageModel('f', 'n', []).message!, /No recorded run yet/);
+    const elsewhere: HistoryStep = { path: ['g'], reason: 'step', time: 0, session: 'Run',
+      values: { g: { args: [{ name: 'n', value: '1' }], locals: [] } } };
+    assert.match(usageModel('f', 'n', [elsewhere]).message!, /recorded no variables/);
+    const without: HistoryStep = { path: ['f'], reason: 'step', time: 0, session: 'Run',
+      values: { f: { args: [{ name: 'm', value: '1' }], locals: [] } } };
+    assert.match(usageModel('f', 'n', [without]).message!, /never held a value/);
+  }],
+  ['card: right-click a variable for where it is defined, modified and used', () => {
+    const host = new PaneEl();
+    const tools = new PaneEl();
+    const asked: string[] = [];
+    const opened: string[] = [];
+    const picked: number[] = [];
+    const pane = new VariablePane(host as unknown as HTMLElement, new PaneEl() as unknown as HTMLElement, {
+      requestChildren: () => {},
+      requestSites: (nodeId, name) => asked.push(`${nodeId}:${name}`),
+      openSite: (nodeId, file, line) => opened.push(`${nodeId}:${file}:${line}`),
+      historyStepPicked: index => picked.push(index),
+    }, tools as unknown as HTMLElement);
+    pane.update({
+      label: 'add', nodeId: 'f',
+      value: { line: '()', atEntry: false, args: [{ name: 'items', value: '[1]' }], locals: [{ name: 'total', value: '1' }] },
+      children: new Map(),
+    });
+    const row = (name: string) => host.section('Local variables')!.children
+      .find(child => child.className.includes('pane-row') && child.children.some(c => c.textContent === name))!;
+    // Only top-level arguments and locals are inspectable; the return value is not a variable.
+    assert.match(row('total').className, /pane-row-inspectable/);
+    assert.equal(row('total').attributes.tabindex, '0'); // reachable for Shift+F10 / the menu key
+    assert.equal(host.section('Return value')!.children.some(c => c.className.includes('inspectable')), false);
 
+    // Right-click: the webview's own menu is suppressed, the card opens, the lookup is asked for.
+    assert.equal(row('total').fire('contextmenu'), true);
+    assert.equal(pane.cardName, 'total');
+    assert.deepEqual(asked, ['f:total']);
+    assert.deepEqual(host.headings(), ['Arguments', 'Local variables', 'Return value', 'total']);
+    const card = () => host.section('total')!;
+    const texts = () => card().children.map(child => child.tag === 'div' && child.className.includes('vcard-row')
+      ? child.children.map(c => c.textContent).join(' | ') : child.textContent);
+    assert.ok(texts().includes('Looking it up…'));
+    assert.ok(texts().some(t => /No recorded run yet/.test(t)));
 
+    // The static answer arrives.
+    pane.setSites({
+      nodeId: 'f', name: 'total', via: 'language server',
+      defined: { file: '/src/sum.py', line: 3, text: 'total = 0' },
+      modified: [{ file: '/src/sum.py', line: 5, text: 'total += x' }, { file: '/src/sum.py', line: 7, text: 'total = -1' }],
+    });
+    assert.deepEqual(texts().slice(1, 5), [
+      'In the source',
+      'Defined | sum.py:3 | total = 0',
+      'Modified | line 5 | total += x',
+      ' | line 7 | total = -1',
+    ]);
+    const go = (label: string) => card().children
+      .find(child => child.children.some(c => c.tag === 'button' && c.textContent === label))!
+      .children.find(c => c.tag === 'button')!;
+    go('line 5').clicks[0]();
+    assert.deepEqual(opened, ['f:/src/sum.py:5']);
 
+    // The run ends: the dynamic half fills in, and each step is a jump.
+    const at = (value: string): HistoryStep => ({ path: ['f'], reason: 'step', time: 0, session: 'Run',
+      values: { f: { args: [], locals: [{ name: 'total', value }] } } });
+    pane.setHistory([at('0'), at('3'), at('3'), at('3')]);
+    assert.deepEqual(texts().filter(t => /^(First|Last)/.test(t)), [
+      'First used | step 1 | 0',
+      'Last changed | step 2 | 3',
+      'Last used | step 4 | 3',
+    ]);
+    go('step 4').clicks[0]();
+    assert.deepEqual(picked, [3]);
 
+    // The two deeper views are toggles on the card; neither is on until asked for.
+    const action = (text: string) => card().children.find(c => c.className === 'vcard-actions')!
+      .children.find(c => c.textContent === text)!;
+    action('Value history').clicks[0]();
+    assert.equal(pane.historyShown, 'total');
+    assert.equal(action('Value history').attributes['aria-pressed'], 'true');
+    action('Watch along path').clicks[0]();
+    assert.deepEqual(host.headings().slice(3), ['total', 'Watch: total', 'History: total']);
+    action('Watch along path').clicks[0]();
+    assert.equal(pane.watched, '');
+
+    // The timeline went to the tools host, not the pane body.
+    assert.equal(host.children.some(child => child.tag === 'details'), false);
+    assert.equal(tools.children.some(child => child.tag === 'details'), true);
+
+    // Escape closes the card; so does selecting another function.
+    card().fire('keydown', { key: 'Escape' });
+    assert.equal(pane.cardName, undefined);
+    row('total').fire('contextmenu');
+    pane.update({ label: 'other', nodeId: 'g', value: { line: '()', atEntry: false, args: [] }, children: new Map() });
+    assert.equal(pane.cardName, undefined);
+    assert.equal(host.section('total'), undefined);
+  }],
+  ['card: a text-search answer says so, and a long list is capped', () => {
+    const host = new PaneEl();
+    const pane = new VariablePane(host as unknown as HTMLElement, new PaneEl() as unknown as HTMLElement, {
+      requestChildren: () => {},
+    });
+    pane.update({ label: 'f', nodeId: 'f', value: { line: '()', atEntry: false, args: [{ name: 'n', value: '1' }] }, children: new Map() });
+    pane.openCard('n');
+    pane.setSites({
+      nodeId: 'f', name: 'n', via: 'text search',
+      modified: Array.from({ length: VariablePane.MAX_CARD_SITES + 3 }, (_, i) => ({ file: '/a.py', line: i + 2, text: `n = ${i}` })),
+    });
+    const notes = host.section('n')!.children.filter(c => c.tag === 'p').map(c => c.textContent);
+    assert.ok(notes.includes('+3 more'));
+    assert.ok(notes.some(note => /text search/.test(note)));
+    const rows = host.section('n')!.children.filter(c => c.className.includes('vcard-row'));
+    assert.equal(rows[0].children.map(c => c.textContent).join(' | '), 'Defined | not found in this function');
+    // An answer for a variable the card is not showing is cached without a redraw.
+    pane.setSites({ nodeId: 'f', name: 'other', via: 'text search', modified: [] });
+    assert.equal(pane.cardName, 'n');
+  }],
+  // --- end variable card ---
 ];
 
 async function main(): Promise<void> {
