@@ -13,6 +13,7 @@ import { asNumber, matchTier, MAX_RESULTS, searchByValue, unquote } from './sear
 import { MAX_HISTORY_ROWS, valueHistoryModel } from './variableHistory'; // variable history
 // --- variable timeline ---
 import { usageModel } from './variableUsage'; // variable card
+import { doneHeadline, doneMeta, doneNotes, formatElapsed } from './recordPane'; // run & record
 import { cellGlyph, cellLabel, MAX_COLUMNS, MAX_LANES, timelineModel, type CellState } from './variableTimeline';
 // --- end variable timeline ---
 import { largeSearchGraph } from '../src/test/mockdata';
@@ -2332,6 +2333,26 @@ const cases: [string, (cy: Core, renderer: GraphRenderer) => void | Promise<void
     assert.equal(pane.cardName, 'n');
   }],
   // --- end variable card ---
+  // --- run & record ---
+  ['record: the finished-run summary says what happened, caveats in order', () => {
+    const done = { kind: 'done' as const, steps: 1234, functions: 5, exitCode: 0, elapsed: 1234, truncated: false, valuesDropped: 0, runtime: 'Python 3.12.3' };
+    assert.equal(doneHeadline(done), 'Recorded 1,234 steps in 5 functions');
+    assert.equal(doneMeta(done), 'Ran 1.2 s · exit code 0 · Python 3.12.3');
+    assert.deepEqual(doneNotes(done), []);
+    assert.equal(formatElapsed(6.2), '6 ms');
+    assert.equal(doneHeadline({ ...done, steps: 1, functions: 1 }), 'Recorded 1 step in 1 function');
+    const notes = doneNotes({ ...done, exitCode: 1, error: 'ZeroDivisionError: division by zero', truncated: true, valuesDropped: 40 });
+    assert.equal(notes.length, 3);
+    assert.match(notes[0], /raised ZeroDivisionError/);
+    assert.match(notes[1], /stopped at 1,234 steps/);
+    assert.match(notes[2], /40 later steps/);
+    assert.match(doneNotes({ ...done, error: 'Stopped.' })[0], /Stopped before the program finished/);
+    assert.match(doneNotes({ ...done, steps: 0 })[0], /right program for this graph/);
+    // A C/C++ crash reads as what it is, not as a Python exception.
+    assert.equal(doneNotes({ ...done, exitCode: 139, error: 'Program received signal SIGSEGV, Segmentation fault.' })[0],
+      'Program received signal SIGSEGV, Segmentation fault. The recording runs up to that line.');
+  }],
+  // --- end run & record ---
 ];
 
 async function main(): Promise<void> {

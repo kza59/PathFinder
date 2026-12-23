@@ -1,7 +1,7 @@
 import { randomBytes } from 'crypto';
 import * as vscode from 'vscode';
 import { expandCallers } from '../graphBuilder';
-import type { BreakpointCounts, CallerExpansionPreview, CallValues, DebugPath, GraphData, GraphMessage, HotCounts, NodeClickedMessage, ReturnValues, SessionHistoryMessage, VariableChildren } from '../types';
+import type { BreakpointCounts, CallerExpansionPreview, CallValues, DebugPath, GraphData, GraphMessage, HotCounts, NodeClickedMessage, RecordEvent, RecordRequest, ReturnValues, SessionHistoryMessage, VariableChildren } from '../types';
 import { callerExpansionPreview } from './callerPreview';
 import { findVariableSites } from '../variableSitesProvider'; // variable card
 
@@ -109,6 +109,12 @@ export class PathFindPanel implements vscode.Disposable {
           && 'count' in message && typeof message.count === 'number') {
           void this.sendVariableChildren(message.ref, message.start, message.count);
         // --- end expand complex variables feature ---
+        // --- run & record ---
+        } else if ((message.type === 'recordSetup' || message.type === 'recordStop')
+          || (message.type === 'recordStart' && 'file' in message && typeof message.file === 'string'
+            && 'args' in message && typeof message.args === 'string')) {
+          PathFindPanel.recordHandler?.(this, message as RecordRequest);
+        // --- end run & record ---
         // --- variable card ---
         } else if (message.type === 'variableSites' && 'nodeId' in message && typeof message.nodeId === 'string'
           && 'name' in message && typeof message.name === 'string' && message.name) {
@@ -236,6 +242,15 @@ export class PathFindPanel implements vscode.Disposable {
   }
   // --- end expand complex variables feature ---
 
+  // --- run & record ---
+  /** Set by registerRunRecord: starts, stops and describes recorded runs for this panel. */
+  public static recordHandler: ((panel: PathFindPanel, message: RecordRequest) => void) | undefined;
+
+  public postRecord(event: RecordEvent): void {
+    this.send({ type: 'record', event });
+  }
+  // --- end run & record ---
+
   // --- variable card ---
   private async sendVariableSites(nodeId: string, name: string): Promise<void> {
     const node = this.graph?.nodes.find(candidate => candidate.id === nodeId);
@@ -357,6 +372,9 @@ export class PathFindPanel implements vscode.Disposable {
         <button id="search-next" class="search-arrow" type="button" aria-label="Next match" title="Next match (Enter)" disabled><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
       </form>
     <div class="graph-controls">
+      <!-- --- run & record --- -->
+      <button id="toggle-record" type="button" aria-pressed="false" title="Run the program without the debugger and record every line, then replay it"><span class="record-dot" aria-hidden="true">&#9679;</span> Run &amp; Record</button>
+      <!-- --- end run & record --- -->
       <button id="fit" type="button">Fit Graph</button>
       <button id="where-to-break" type="button" title="Find diamond-marked chokepoints for breakpoint suggestions"><span class="chokepoint-icon" aria-hidden="true">&#9671;</span> Suggest Breakpoint</button>
       <label class="noise-toggle"><input id="show-noise" type="checkbox"> Show Noise Functions <span id="noise-count" class="control-count" hidden></span></label>
@@ -374,6 +392,37 @@ export class PathFindPanel implements vscode.Disposable {
        never a child, so #graph keeps exactly filling <main> and every overlay positioned in
        <main>'s coordinate space (pills, locals band, truncation, outlines, tooltip) stays aligned. -->
   <div id="workspace">
+  <!-- --- run & record --- the left-hand twin of the variables pane: also a sibling of <main> -->
+  <aside id="record-pane" aria-labelledby="record-pane-title" hidden>
+    <div class="pane-header">
+      <h2 id="record-pane-title">Run &amp; Record</h2>
+      <button id="record-pane-close" type="button" aria-label="Hide Run &amp; Record" title="Hide">&times;</button>
+    </div>
+    <div id="record-pane-body">
+      <p class="record-intro">Runs your program <b>without a debug session</b> (Python, or C/C++ built with <code>-g</code>) and records every line inside this graph's functions: the path, the variables, the return values. Then replay it step by step.</p>
+      <label for="record-file">Program</label>
+      <select id="record-file"></select>
+      <div id="record-build-row" class="record-field" hidden>
+        <label for="record-build">Build first</label>
+        <input id="record-build" type="text" placeholder="e.g. make (compile with -g)" autocomplete="off" spellcheck="false">
+      </div>
+      <label for="record-args">Arguments</label>
+      <input id="record-args" type="text" placeholder="optional" autocomplete="off" spellcheck="false">
+      <p id="record-python" class="record-meta"></p>
+      <div class="record-actions">
+        <button id="record-start" class="record-primary" type="button"><span class="record-dot" aria-hidden="true">&#9679;</span> Run &amp; Record</button>
+        <button id="record-stop" class="record-secondary" type="button" hidden>&#9632; Stop</button>
+      </div>
+      <p id="record-status" role="status" aria-live="polite"></p>
+      <section id="record-result" aria-label="Recording result" hidden></section>
+      <details id="record-output-box" open hidden>
+        <summary>Program output</summary>
+        <pre id="record-output"></pre>
+      </details>
+    </div>
+  </aside>
+  <div id="record-resizer" class="record-gap" hidden></div>
+  <!-- --- end run & record --- -->
   <main>
     <div id="graph" role="img" aria-label="Directed function call graph"></div>
     <div id="node-pills" hidden></div>

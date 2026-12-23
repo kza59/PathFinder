@@ -10,6 +10,7 @@ import { registerExplainPath } from './explainPath'; // optional AI explanation 
 import { registerCrashGraph } from './crashGraph'; // open the graph on a crash
 import { registerBreakpointMarkers } from './breakpoints'; // breakpoint markers
 import { registerSessionHistory } from './sessionHistory'; // session history
+import { registerRunRecord } from './runRecord'; // run & record
 
 export function activate(context: vscode.ExtensionContext) {
   registerGraphRendererTestCommands(context);
@@ -22,6 +23,7 @@ export function activate(context: vscode.ExtensionContext) {
   // --- end hot-path counting ---
   registerBreakpointMarkers(context); // breakpoint markers
   registerSessionHistory(context); // session history
+  registerRunRecord(context); // run & record
 
   // --- click-to-code feature ---
   // The panel is created lazily (and re-created after it's closed), so subscribe per panel instance.

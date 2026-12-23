@@ -21,6 +21,28 @@ function lastSegment(name: string): string {
 }
 
 /**
+ * The graph node one Python code object stands for, among the nodes of its own file: see
+ * mapHotCounts for the rule. Shared with Run & Record, so both features agree on every match.
+ */
+export function matchFunctionNode(
+  fn: Pick<HotFunction, 'qualname' | 'line' | 'endLine'>,
+  nodes: readonly GraphData['nodes'][number][],
+): GraphData['nodes'][number] | undefined {
+  if (fn.qualname === MODULE_NAME) {
+    return nodes.find(node => node.label === MODULE_NAME);
+  }
+  let match: GraphData['nodes'][number] | undefined;
+  for (const node of nodes) {
+    if (node.label !== MODULE_NAME && fn.line <= node.line && node.line <= fn.endLine
+        && lastSegment(node.label) === lastSegment(fn.qualname)
+        && (!match || node.line < match.line)) {
+      match = node;
+    }
+  }
+  return match;
+}
+
+/**
  * Maps counted Python functions onto graph nodes. Matches by location, not by building an id from
  * the name: Python's qualnames ("outer.<locals>.inner") differ from the graph's labels ("outer.inner"),
  * and graph ids can carry an "@line" suffix.
@@ -51,18 +73,7 @@ export function mapHotCounts(functions: HotFunction[], graph: GraphData | undefi
   for (const fn of functions) {
     const file = normalizePath(fn.file);
     const nodes = nodesByFile.get(file) ?? [];
-    let match: GraphData['nodes'][number] | undefined;
-    if (fn.qualname === MODULE_NAME) {
-      match = nodes.find(node => node.label === MODULE_NAME);
-    } else {
-      for (const node of nodes) {
-        if (node.label !== MODULE_NAME && fn.line <= node.line && node.line <= fn.endLine
-            && lastSegment(node.label) === lastSegment(fn.qualname)
-            && (!match || node.line < match.line)) {
-          match = node;
-        }
-      }
-    }
+    const match = matchFunctionNode(fn, nodes);
     if (match) {
       counts[match.id] = (counts[match.id] ?? 0) + fn.count;
       // --- return values feature ---

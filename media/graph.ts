@@ -13,6 +13,7 @@ import { edgeRoute, targetLayout, NODE_HEIGHT, NODE_WIDTH, type TargetLayout } f
 import type { BreakpointCounts, CallArg, CallValue, CallValues, DebugPath, GraphData, GraphMessage, GraphNode, HistoryStep, HotCounts, ReturnValues, VariableChildren, WebviewMessage } from '../src/types';
 import { MAX_CHILDREN, shortenValue } from '../src/callValues'; // return values + expand features (no vscode imports there)
 import { VariablePane } from './variablePane'; // variable inspector panel
+import { RecordPane } from './recordPane'; // run & record
 import type { WatchFrame } from './watchVariable'; // watch variable
 
 // --- return values feature ---
@@ -952,6 +953,33 @@ export function initializeGraphWebview(): void {
   paneToggle.addEventListener('click', () => showPane(paneHost.hidden));
   paneClose.addEventListener('click', () => showPane(false));
 
+  // --- run & record ---
+  const recordHost = document.getElementById('record-pane') as HTMLElement;
+  const recordGap = document.getElementById('record-resizer') as HTMLElement;
+  const recordToggle = document.getElementById('toggle-record') as HTMLButtonElement;
+  const byId = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+  const recordPane = new RecordPane({
+    file: byId('record-file'), args: byId('record-args'), python: byId('record-python'),
+    build: byId('record-build'), buildRow: byId('record-build-row'),
+    start: byId('record-start'), stop: byId('record-stop'), status: byId('record-status'),
+    result: byId('record-result'), output: byId('record-output'), outputBox: byId('record-output-box'),
+  }, {
+    post: message => vscode.postMessage(message),
+    goToStep: index => goToStep(index),
+  });
+  const showRecord = (show: boolean) => {
+    recordHost.hidden = !show;
+    recordGap.hidden = !show;
+    recordToggle.setAttribute('aria-pressed', String(show));
+    if (show) {
+      vscode.postMessage({ type: 'recordSetup' }); // the graph's files may have changed since
+    }
+    cy.resize();
+  };
+  recordToggle.addEventListener('click', () => showRecord(recordHost.hidden));
+  byId('record-pane-close').addEventListener('click', () => showRecord(false));
+  // --- end run & record ---
+
   paneResizer.addEventListener('pointerdown', event => {
     event.preventDefault();
     paneResizer.classList.add('dragging');
@@ -1410,6 +1438,9 @@ export function initializeGraphWebview(): void {
       case 'graph':
         truncationMarkers.setPreviews({});
         renderer.renderGraph(message.graph);
+        if (!recordHost.hidden && !recordPane.isRunning) {
+          vscode.postMessage({ type: 'recordSetup' }); // run & record: new graph, new program list
+        }
         break;
       case 'callerPreviews':
         truncationMarkers.setPreviews(message.previews);
@@ -1448,6 +1479,11 @@ export function initializeGraphWebview(): void {
         refreshPane(); // variable inspector panel
         break;
       // --- end expand complex variables feature ---
+      // --- run & record ---
+      case 'record':
+        recordPane.receive(message.event);
+        break;
+      // --- end run & record ---
       // --- variable card ---
       case 'variableSites':
         variablePane.setSites(message.sites);

@@ -97,6 +97,40 @@ export interface VariableSites {
 }
 // --- end variable card ---
 
+// --- run & record ---
+/**
+ * Something Run & Record can run: a Python file, or a native (C/C++) program built with debug info.
+ * Both record into the same format, so everything after the run is the same code.
+ */
+export interface RecordTarget {
+  path: string;                  // the .py file, or the executable
+  kind: 'python' | 'native';
+  label: string;                 // what the picker shows
+  build?: string;                // native: the shell command that (re)builds it, e.g. "make"; run first
+  args?: string;                 // from the launch configuration it came from, if any
+}
+
+/** What the Run & Record panel hears from the extension while it runs a program. */
+export type RecordEvent =
+  | { kind: 'setup'; targets: RecordTarget[]; target?: string; python: string; gdb?: string } // gdb: absent where it is not installed
+  | { kind: 'building'; command: string }
+  | { kind: 'started'; file: string; runner: string }   // runner: the interpreter, or gdb
+  | { kind: 'progress'; steps: number; elapsed: number }       // elapsed: ms of wall time
+  | { kind: 'output'; text: string; stream: 'out' | 'err' }
+  | {
+    kind: 'done';
+    steps: number;            // steps recorded (and sent as the session history)
+    functions: number;        // graph functions the run entered
+    exitCode: number;
+    elapsed: number;          // ms the program ran, as the recorder measured it
+    truncated: boolean;       // the step cap was reached; the program still ran to the end
+    valuesDropped: number;    // steps kept without variables, over the value budget
+    error?: string;           // the program's uncaught exception or fatal signal, or "Stopped."
+    runtime?: string;         // what ran it: "Python 3.12.3", "gdb 15.0"
+  }
+  | { kind: 'failed'; message: string }; // the recorder itself could not run
+// --- end run & record ---
+
 // --- session history ---
 // --- per-step variable capture ---
 /**
@@ -147,7 +181,8 @@ export type GraphMessage =
   | { type: 'breakpoints'; counts: BreakpointCounts } // breakpoint markers
   | { type: 'variableChildren'; result: VariableChildren } // expand complex variables feature
   | SessionHistoryMessage // session history
-  | { type: 'variableSites'; sites: VariableSites }; // variable card
+  | { type: 'variableSites'; sites: VariableSites } // variable card
+  | { type: 'record'; event: RecordEvent }; // run & record
 
 export interface NodeClickedMessage {
   type: 'nodeClicked';
@@ -193,6 +228,15 @@ export interface VariableSitesMessage {
 }
 // --- end variable card ---
 
+// --- run & record ---
+/** Webview -> extension: list the runnable files, start a recorded run, or stop it. */
+export type RecordRequest =
+  | { type: 'recordSetup' }
+  | { type: 'recordStart'; file: string; args: string; build?: string }
+  | { type: 'recordStop' };
+// --- end run & record ---
+
 export type WebviewMessage = { type: 'ready' } | NodeClickedMessage | CopyPathMessage | ExpandCallersMessage
   | PreviewCallersMessage | ExpandVariableMessage // expand complex variables feature
-  | VariableSitesMessage; // variable card
+  | VariableSitesMessage // variable card
+  | RecordRequest; // run & record
